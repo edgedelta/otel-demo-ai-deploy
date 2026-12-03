@@ -256,3 +256,78 @@ func TestQuoteExpressShippingFailureFallsBackWithoutTrailingSleep(t *testing.T) 
 		t.Errorf("failed quotes took %v, want less than %v (no sleep after final attempt)", elapsed, max)
 	}
 }
+
+// TestQuoteExpressShippingSleepsOnlyBetweenFailedAttempts records when each
+// shipping quote request starts and checks that quoteExpressShipping backs off
+// only between failed attempts: never after a successful quote and never after
+// the final attempt.
+func TestQuoteExpressShippingSleepsOnlyBetweenFailedAttempts(t *testing.T) {
+	prevLogger, prevTracer := logger, tracer
+	logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	tracer = noop.NewTracerProvider().Tracer("test")
+	t.Cleanup(func() { logger, tracer = prevLogger, prevTracer })
+
+	// Generous bound for "returned without sleeping" that is still well below one backoff.
+	noSleep := expressQuoteBackoff / 2
+
+	tests := []struct {
+		desc      string
+		failures  int // number of leading attempts that fail
+		wantCalls int
+		wantUnits int64
+	}{
+		{desc: "first attempt succeeds", failures: 0, wantCalls: 1, wantUnits: 12},
+		{desc: "second attempt succeeds", failures: 1, wantCalls: 2, wantUnits: 12},
+		{desc: "final attempt succeeds", failures: expressQuoteAttempts - 1, wantCalls: expressQuoteAttempts, wantUnits: 12},
+		{desc: "all attempts fail", failures: expressQuoteAttempts, wantCalls: expressQuoteAttempts, wantUnits: 5},
+	}
+	for _, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			var callTimes []time.Time
+			cs := &checkout{
+				shippingSvcAddr: "http://shipping.test",
+				httpClient: &http.Client{
+					Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+						callTimes = append(callTimes, time.Now())
+						if len(callTimes) <= tc.failures {
+							return &http.Response{
+								StatusCode: http.StatusServiceUnavailable,
+								Body:       io.NopCloser(strings.NewReader("")),
+								Header:     make(http.Header),
+								Request:    req,
+							}, nil
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(strings.NewReader(`{"cost_usd":{"currency_code":"USD","units":12,"nanos":0}}`)),
+							Header:     make(http.Header),
+							Request:    req,
+						}, nil
+					}),
+				},
+			}
+
+			standard := &pb.Money{CurrencyCode: "USD", Units: 5}
+			got := cs.quoteExpressShipping(context.Background(), &pb.Address{}, nil, standard)
+			returned := time.Now()
+
+			if len(callTimes) != tc.wantCalls {
+				t.Fatalf("quoteShipping calls = %d, want %d", len(callTimes), tc.wantCalls)
+			}
+			if got.GetUnits() != tc.wantUnits {
+				t.Errorf("quote units = %d, want %d", got.GetUnits(), tc.wantUnits)
+			}
+			if tc.failures >= expressQuoteAttempts && got != standard {
+				t.Errorf("quote = %v, want standard fallback %v", got, standard)
+			}
+			for i := 1; i < len(callTimes); i++ {
+				if gap := callTimes[i].Sub(callTimes[i-1]); gap < expressQuoteBackoff {
+					t.Errorf("gap before attempt %d = %v, want at least backoff %v after a failed attempt", i+1, gap, expressQuoteBackoff)
+				}
+			}
+			if tail := returned.Sub(callTimes[len(callTimes)-1]); tail >= noSleep {
+				t.Errorf("returned %v after the last attempt, want less than %v (no sleep after a successful or final attempt)", tail, noSleep)
+			}
+		})
+	}
+}
