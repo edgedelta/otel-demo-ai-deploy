@@ -525,7 +525,13 @@ func (cs *checkout) quoteExpressShipping(ctx context.Context, address *pb.Addres
 			return q
 		}
 		if attempt < expressQuoteAttempts {
-			time.Sleep(expressQuoteBackoff)
+			timer := time.NewTimer(expressQuoteBackoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return quote
+			case <-timer.C:
+			}
 		}
 	}
 	return quote
