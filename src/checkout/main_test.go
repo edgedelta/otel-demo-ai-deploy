@@ -331,3 +331,45 @@ func TestQuoteExpressShippingSleepsOnlyBetweenFailedAttempts(t *testing.T) {
 		})
 	}
 }
+
+// TestQuoteExpressShippingStopsRetryingWhenContextDone cancels the request
+// context while the first express quote attempt fails and checks that
+// quoteExpressShipping returns the standard quote at once instead of waiting
+// out the backoff and issuing further attempts.
+func TestQuoteExpressShippingStopsRetryingWhenContextDone(t *testing.T) {
+	prevLogger, prevTracer := logger, tracer
+	logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	tracer = noop.NewTracerProvider().Tracer("test")
+	t.Cleanup(func() { logger, tracer = prevLogger, prevTracer })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	calls := 0
+	cs := &checkout{
+		shippingSvcAddr: "http://shipping.test",
+		httpClient: &http.Client{
+			Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				// The caller gives up while the express quote is failing.
+				cancel()
+				return nil, fmt.Errorf("shipping unavailable")
+			}),
+		},
+	}
+
+	standard := &pb.Money{CurrencyCode: "USD", Units: 5}
+	start := time.Now()
+	got := cs.quoteExpressShipping(ctx, &pb.Address{}, nil, standard)
+	elapsed := time.Since(start)
+
+	if calls != 1 {
+		t.Errorf("quoteShipping calls = %d, want 1 (no attempts after the context is done)", calls)
+	}
+	if got != standard {
+		t.Errorf("quote = %v, want standard fallback %v", got, standard)
+	}
+	if elapsed >= expressQuoteBackoff/2 {
+		t.Errorf("returned after %v, want less than %v (backoff must stop when the context is done)", elapsed, expressQuoteBackoff/2)
+	}
+}
