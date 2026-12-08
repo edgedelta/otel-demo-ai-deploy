@@ -25,7 +25,29 @@ env:
   DEPLOY_SHA: ${{ inputs.sha || github.sha }}
 
 jobs:
+  test:
+    # Gates the build and deploy: a failing checkout test stops the run before any image or deployment work.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: src/checkout/go.mod
+          cache-dependency-path: src/checkout/go.sum
+
+      - name: Test checkout
+        working-directory: src/checkout
+        run: go test ./...
+
   build:
+    needs: test
     # The demo nodes are arm64, so the image is built on an arm64 runner.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
@@ -68,7 +90,7 @@ jobs:
 
   deploy:
     # The only job in the demo environment, so each run creates exactly one GitHub deployment.
-    needs: build
+    needs: [test, build]
     # Runs inside the demo cluster, whose API is private; the runner's service account deploys the shop.
     runs-on: otel-demo-deploy
     environment: demo
